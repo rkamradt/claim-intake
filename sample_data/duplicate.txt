@@ -13,7 +13,8 @@ TOTAL AMOUNT: $1215.50
 
 Signature: Jane Smith
 
-NOTE: Identical content to clean_claim.txt.
-      Uploading this file a second time should produce the same idempotency key
-      (same ETag, different S3 key UUID) — verify that only one DynamoDB record
-      exists after both uploads. See LEARNING.md PR 3 section on idempotency.
+NOTE: Same content as clean_claim.txt (minus this note).
+      Two uploads always produce DIFFERENT idempotency keys because each upload
+      gets a unique S3 key (UUID). Two uploads = two separate DynamoDB records.
+      Idempotency only protects against SQS re-delivering the SAME message
+      (same s3_key). See LEARNING.md PR 3 section on idempotency.

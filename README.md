@@ -66,18 +66,27 @@ graph TD
 ### Prerequisites
 
 - Docker
-- [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html)
-- `pip install aws-sam-cli-local awscli-local`
-- LocalStack running in K3s (or locally): `kubectl port-forward -n localstack svc/localstack 4566:4566`
+- Python 3.12
+- `pip install aws-sam-cli-local` (installs both `samlocal` and `awslocal`)
+- LocalStack running: either port-forwarded from K3s or started locally with Docker
+
+```bash
+# Port-forward from the cluster
+kubectl port-forward -n localstack svc/localstack 4566:4566
+
+# Or start locally (requires LocalStack auth token)
+LOCALSTACK_AUTH_TOKEN=<token> docker run -p 4566:4566 localstack/localstack:4.4
+```
 
 ### Configure dummy credentials
 
 LocalStack accepts any non-empty credentials:
 
 ```bash
-aws configure set aws_access_key_id test
-aws configure set aws_secret_access_key test
-aws configure set region us-east-1
+export AWS_ACCESS_KEY_ID=test
+export AWS_SECRET_ACCESS_KEY=test
+export AWS_DEFAULT_REGION=us-east-1
+export AWS_ENDPOINT_URL=http://localhost:4566
 ```
 
 ### Deploy
@@ -88,29 +97,71 @@ samlocal deploy \
   --stack-name claim-intake \
   --resolve-s3 \
   --no-confirm-changeset \
-  --parameter-overrides AnthropicApiKey=<key> UseRealAI=false
+  --parameter-overrides AnthropicApiKey=mock UseRealAI=false
 ```
 
 ### Get the API URL
 
+LocalStack API Gateway uses path-based routing, not the domain in CloudFormation Outputs.
+Retrieve the API ID via CloudFormation:
+
 ```bash
-awslocal cloudformation describe-stacks \
+API_ID=$(aws cloudformation describe-stack-resource \
   --stack-name claim-intake \
-  --query 'Stacks[0].Outputs[?OutputKey==`ApiUrl`].OutputValue' \
-  --output text
+  --logical-resource-id ClaimIntakeApi \
+  --query 'StackResourceDetail.PhysicalResourceId' \
+  --output text)
+
+API_URL="http://localhost:4566/restapis/${API_ID}/v1/_user_request_"
 ```
 
 ### Hit the health endpoint
 
 ```bash
-curl <API_URL>/health
+curl "${API_URL}/health"
 # {"status": "ok", "service": "claim-intake"}
 ```
 
-### Real-AI mode (demo)
+### Upload a sample claim
 
-Pass `UseRealAI=true` and a real `AnthropicApiKey` as parameter overrides. A daily
-call cap is enforced by the reconcile Lambda (see `template.yaml` for the limit).
+```bash
+# Get a presigned upload URL
+RESP=$(curl -s -X POST "${API_URL}/uploads" \
+  -H 'Content-Type: application/json' \
+  -d '{"filename": "clean_claim.txt"}')
+UPLOAD_URL=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['upload_url'])")
+S3_KEY=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['s3_key'])")
+
+# Upload the file and capture ETag
+ETAG=$(curl -s -D - -X PUT "$UPLOAD_URL" \
+  -H 'Content-Type: text/plain' \
+  --data-binary @sample_data/clean_claim.txt | grep -i etag | awk '{print $2}' | tr -d '"' | tr -d '\r')
+
+# Compute idempotency key
+CLAIM_ID=$(python3 -c "
+import hashlib; s='${S3_KEY}:${ETAG}'
+print(hashlib.sha256(s.encode()).hexdigest()[:32])
+")
+
+# Poll for the result
+sleep 5
+curl "${API_URL}/claims/${CLAIM_ID}" | python3 -m json.tool
+```
+
+### Real-AI mode
+
+Pass `UseRealAI=true` and a real `AnthropicApiKey`:
+
+```bash
+samlocal deploy \
+  --stack-name claim-intake \
+  --resolve-s3 \
+  --no-confirm-changeset \
+  --parameter-overrides AnthropicApiKey=<your-key> UseRealAI=true
+```
+
+The extract Lambda will call `claude-haiku-4-5-20251001` for each upload.
+Mock mode is used for all CI runs.
 
 ---
 
@@ -119,21 +170,24 @@ call cap is enforced by the reconcile Lambda (see `template.yaml` for the limit)
 ```bash
 pip install -e ".[dev]"
 pytest tests/unit -v
-pytest tests/e2e -v   # requires LocalStack running + API_URL set
+
+# E2E requires LocalStack running and the stack deployed
+API_URL=http://localhost:4566/restapis/<api-id>/v1/_user_request_ \
+pytest tests/e2e -v
 ```
 
 ---
 
 ## CI
 
-Every PR runs:
+Every push/PR runs:
 1. **AI gate** — gitleaks + kube-linter + Claude diff review
 2. **SAM CI** — spins up throwaway LocalStack, `samlocal deploy`, smoke test, unit + e2e tests
 
-Anthropic calls are mocked in CI (`USE_MOCK_AI=true`). CI is free and repeatable.
+Anthropic calls are mocked in CI (`USE_REAL_AI=false`). CI is free and repeatable.
 
-On merge to main: builds `Dockerfile.deploy` → pushes to GHCR → ArgoCD PostSync
-Job deploys the stack to the persistent LocalStack in the K3s cluster (PR 5).
+On merge to main: builds `Dockerfile` → pushes to GHCR → ArgoCD PostSync Job deploys
+the stack to the persistent LocalStack in the K3s cluster (see [LEARNING.md](LEARNING.md) PR 5).
 
 ---
 
@@ -163,16 +217,19 @@ See [LEARNING.md](LEARNING.md) — PR 4 section.
 ```
 claim-intake/
 ├── template.yaml          # AWS SAM — single source of truth for all infra
+├── Dockerfile             # multi-stage: sam build → deploy image (PR 5)
+├── deploy.sh              # entrypoint: waits for LocalStack, runs samlocal deploy
 ├── lambdas/
 │   ├── health/            # GET /health
+│   ├── upload/            # POST /uploads — returns presigned S3 PUT URL
+│   ├── claim/             # GET /claims/{id} — reads DynamoDB
 │   ├── extract/           # S3 trigger → Anthropic → SQS  (PR 2)
 │   ├── verify/            # SQS → DynamoDB                (PR 3)
 │   └── reconcile/         # EventBridge schedule          (PR 4)
 ├── tests/
-│   ├── unit/              # pytest: verify rules, idempotency, parsing
+│   ├── unit/              # pytest: verify rules, idempotency, parsing, reconcile
 │   └── e2e/               # pytest: full upload → assert final state
-├── sample_data/           # synthetic claim docs           (PR 6)
-├── Dockerfile.deploy      # samlocal deploy image          (PR 5)
-├── LEARNING.md            # running serverless explainer
+├── sample_data/           # synthetic claim documents for testing
+├── LEARNING.md            # running serverless explainer (one section per PR)
 └── README.md
 ```
